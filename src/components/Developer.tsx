@@ -7,19 +7,19 @@ type Props = { close: () => void; saved: (name: string, reset: boolean) => void 
 export function Developer({ close, saved }: Props) {
   const [pin, setPin] = useState('');
   const [settings, setSettings] = useState<{ adminName: string; adminEmail: string; configured: boolean }>();
+  const [admins, setAdmins] = useState<{ id?: string; name: string; pin?: string }[]>([]);
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
 
   async function run(action: string, fields: Record<string, FormDataEntryValue> = {}) {
     setBusy(true);
     try {
-      const data = await api.developer({ action, pin, ...fields });
+      const data = await api.developer({ action, pin, ...fields, admins });
       setSettings(data);
+      setAdmins(data.admins);
       if (action === 'save') {
-        saved(data.adminName, !!fields.adminPin);
-        toast.success(
-          fields.adminPin ? 'Settings saved. Sign in again with the new PIN.' : 'Settings saved.',
-        );
+        saved(data.adminName, data.reset);
+        toast.success(data.reset ? 'Settings saved. Sign in again.' : 'Settings saved.');
         close();
       }
       if (action === 'test') toast.success('Test accepted by Power Automate.');
@@ -73,6 +73,64 @@ export function Developer({ close, saved }: Props) {
                 placeholder="Four digits or leave unchanged"
               />
             </label>
+            <div className="pt-4 border-t space-y-3">
+              <div className="flex justify-between">
+                <h3>Additional admins</h3>
+                <button
+                  type="button"
+                  className="text-blue-700"
+                  onClick={() => {
+                    setDirty(true);
+                    setAdmins([...admins, { name: '' }]);
+                  }}
+                >
+                  + Add admin
+                </button>
+              </div>
+              <p className="font-normal text-slate-600">
+                Each admin signs in with a unique PIN. Changing accounts signs everyone out.
+              </p>
+              {admins.map((a, i) => (
+                <div key={a.id || i} className="rounded bg-slate-50 p-3 space-y-2">
+                  <input
+                    aria-label="Additional name"
+                    placeholder="Name"
+                    className={input}
+                    required
+                    maxLength={60}
+                    value={a.name}
+                    onChange={(e) =>
+                      setAdmins(admins.map((b) => (a === b ? { ...b, name: e.target.value } : b)))
+                    }
+                  />
+                  <input
+                    aria-label="Additional PIN"
+                    autoComplete="new-password"
+                    type="password"
+                    inputMode="numeric"
+                    pattern="[0-9]{4}"
+                    maxLength={4}
+                    required={!a.id}
+                    placeholder={a.id ? 'Leave blank to keep PIN' : 'Four-digit PIN'}
+                    className={input}
+                    value={a.pin || ''}
+                    onChange={(e) =>
+                      setAdmins(admins.map((b) => (a === b ? { ...b, pin: e.target.value } : b)))
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="text-red-700"
+                    onClick={() => {
+                      setAdmins(admins.filter((b) => a !== b));
+                      setDirty(true);
+                    }}
+                  >
+                    Remove admin
+                  </button>
+                </div>
+              ))}
+            </div>
             <h3 className="pt-4 border-t">
               Power Automate · {settings.configured ? 'Configured' : 'Not configured'}
             </h3>

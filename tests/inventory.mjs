@@ -160,6 +160,42 @@ try {
   assert.equal(reportId('https://example.org/?scan=PNE-001'), 'PNE-001');
   assert.equal(reportId('https://example.org/?reportLowStock=ELE-001'), 'ELE-001');
   assert.equal(formatCsv([['Valve "A", B', 0, null], ['=2+2']]), `"Valve ""A"", B","0",""\r\n"'=2+2"`);
+  {
+    const developer = { action: 'save', pin: '2222', adminName: 'Test', adminEmail: '' };
+    await call('developer', { ...developer, admins: [{ name: 'Second', pin: '1234' }] }, 400);
+    const added = await call('developer', { ...developer, admins: [{ name: 'Second', pin: '9876' }] });
+    assert.deepEqual(Object.keys(added.admins[0]).sort(), ['id', 'name']);
+    await call('orders', undefined, 401);
+    const second = await call('login', { pin: '9876' });
+    assert.equal(second.adminName, 'Second');
+    token = second.token;
+    const other = (await call('inventory')).find((i) => i.status === 'Normal');
+    const purchase = await call('orders', {
+      itemId: other.id,
+      supplierName: 'Vendor',
+      quantity: 10,
+      cost: 50,
+    });
+    assert.equal(purchase.orderedBy, 'Second');
+    const first = { id, expectedStatus: 'Low Stock', quantity: 17 };
+    const next = { id: other.id, expectedStatus: 'Ordering', orderId: purchase.id, quantity: 10, cost: 25 };
+    const receive = (items, status) => call('inventory/bulk-restock', { items }, status);
+    await receive([first, { ...next, quantity: 0 }], 400);
+    await receive([first, { ...next, orderId: 'stale' }], 409);
+    assert.equal((await current()).status, 'Low Stock');
+    await receive([first, next], 200);
+    const history = await call('orders');
+    assert.equal(history.find((o) => o.id === purchase.id).restockedBy, 'Second');
+    assert.equal(history.find((o) => o.quantity === 17).cost, null);
+    const ref = (await call('price-reference/' + other.id))[0];
+    assert.equal(ref.quantity, 10);
+    assert.equal(Number(ref.price), 25);
+    await call('developer', { ...developer, admins: [] });
+    await call('orders', undefined, 401);
+    await call('login', { pin: '9876' }, 401);
+    token = (await call('login', { pin: '1234' })).token;
+    api.authorize(token);
+  }
   await call('logout', {});
   let expired = false;
   api.onExpired(() => {

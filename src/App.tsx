@@ -1,6 +1,31 @@
+import { Restock, Pieces, unitPrice } from './components/Restock';
 import React, { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { io } from 'socket.io-client';
-import { PackagePlus, CheckCircle, CheckCircle2, AlertTriangle, List, AlertCircle, Settings, Plus, ShoppingCart, Trash2, X, FileText, Shield, User, Cog, Wind, Zap, Lock, QrCode, HelpCircle, Printer, Search, DollarSign } from 'lucide-react';
+import {
+  PackagePlus,
+  CheckCircle,
+  CheckCircle2,
+  AlertTriangle,
+  List,
+  AlertCircle,
+  Settings,
+  Plus,
+  ShoppingCart,
+  Trash2,
+  X,
+  FileText,
+  Shield,
+  User,
+  Cog,
+  Wind,
+  Zap,
+  Lock,
+  QrCode,
+  HelpCircle,
+  Printer,
+  Search,
+  DollarSign,
+} from 'lucide-react';
 import { Toaster, toast } from 'sonner';
 import { QRCodeCanvas } from 'qrcode.react';
 import { Category, InventoryItem, Order, PriceReference, Supplier } from './types';
@@ -14,7 +39,14 @@ import { downloadCsv, reportId } from './services/reports';
 const QRScannerModal = lazy(() => import('./components/QRScannerModal'));
 const OrderAnalysis = lazy(() => import('./components/OrderAnalysis'));
 
-const emptyOrder = { isOpen: false, item: null, supplierName: '', cost: '', priceReferences: [] };
+const emptyOrder = {
+  isOpen: false,
+  item: null,
+  supplierName: '',
+  cost: '',
+  quantity: '1',
+  priceReferences: [],
+};
 
 export default function App() {
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
@@ -22,6 +54,10 @@ export default function App() {
   const [bulkItemsText, setBulkItemsText] = useState('');
   const [userRole, setUserRole] = useState<'Admin' | 'User'>('User');
   const [selectedCategory, setSelectedCategory] = useState<Category>('Mechanical');
+  const [stockStatus, setStockStatus] = useState('All');
+  const [orderStatus, setOrderStatus] = useState('All');
+  const [days, setDays] = useState(0);
+  const [receiving, setReceiving] = useState<InventoryItem[]>([]);
   const [filterCategory, setFilterCategory] = useState<Category | 'All'>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [orderHistory, setOrderHistory] = useState<Order[]>([]);
@@ -34,7 +70,7 @@ export default function App() {
     item: null,
   });
   const [allPriceReferences, setAllPriceReferences] = useState<PriceReference[]>([]);
-  const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
+  const [checkedItems, setSelectedItemIds] = useState<Set<string>>(new Set());
   const [isProcessing, setIsProcessing] = useState(false);
   const [isQRScannerOpen, setIsQRScannerOpen] = useState(false);
   const [rfqModal, setRfqModal] = useState<{ isOpen: boolean; selectedIds: string[] }>({
@@ -59,7 +95,7 @@ export default function App() {
     isOpen: false,
     orderIds: [],
   });
-  const [selectedOrderIds, setSelectedOrderIds] = useState<Set<string>>(new Set());
+  const [checkedOrders, setSelectedOrderIds] = useState<Set<string>>(new Set());
 
   // Order Modal State
   const [orderModal, setOrderModal] = useState<{
@@ -67,7 +103,8 @@ export default function App() {
     item: InventoryItem | null;
     supplierName: string;
     cost: string;
-    priceReferences: { supplierName: string; price: number }[];
+    quantity: string;
+    priceReferences: PriceReference[];
   }>(emptyOrder);
 
   // Tutorial Modal State
@@ -91,6 +128,9 @@ export default function App() {
 
   const signOut = useCallback(() => {
     api.logout();
+    setReceiving([]);
+    setDays(0);
+    setOrderStatus('All');
     fetchNumber.current++;
     setUserRole('User');
     setActiveTab('inventory');
@@ -177,7 +217,8 @@ export default function App() {
 
   useEffect(() => {
     setSelectedItemIds(new Set());
-  }, [filterCategory, searchQuery]);
+  }, [filterCategory, searchQuery, stockStatus]);
+  useEffect(() => setSelectedOrderIds(new Set()), [days, orderStatus]);
 
   // Links and camera scans require the same confirmation, including old QR labels.
   useEffect(() => {
@@ -270,21 +311,7 @@ export default function App() {
     }
   };
 
-  const handleRestock = async (item: InventoryItem) => {
-    if (isProcessing || item.status === 'Normal') return;
-    setIsProcessing(true);
-    try {
-      const pending = orderHistory.find((o) => o.itemId === item.id && o.status === 'Pending');
-      await api.restock(item, pending?.id);
-      await fetchData();
-      toast.success('Restocked ' + item.name);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Restock failed');
-      void fetchData();
-    } finally {
-      setIsProcessing(false);
-    }
-  };
+  const handleRestock = (item: InventoryItem) => setReceiving([item]);
 
   const handleRequestOrderClick = async (item: InventoryItem) => {
     if (isProcessing) return;
@@ -296,6 +323,7 @@ export default function App() {
         item,
         supplierName: priceReferences[0]?.supplierName || '',
         cost: '',
+        quantity: '1',
         priceReferences,
       });
     } catch (error) {
@@ -313,6 +341,7 @@ export default function App() {
     try {
       await api.addOrder({
         itemId: item.id,
+        quantity: Number(orderModal.quantity),
         expectedStatus: item.status,
         supplierName: orderModal.supplierName.trim(),
         ...(orderModal.cost.trim() ? { cost: Number(orderModal.cost) } : {}),
@@ -338,7 +367,7 @@ export default function App() {
     if (!supplier || !Number.isFinite(price)) return toast.error('Enter a supplier and price.');
     setIsProcessing(true);
     try {
-      await api.savePriceReference(item.id, supplier, price);
+      await api.savePriceReference(item.id, supplier, price, Number(fields.get('quantity')));
       await fetchData();
       form.reset();
       toast.success('Price updated for ' + item.name);
@@ -392,6 +421,7 @@ export default function App() {
       if (!items.length) return;
       setSearchQuery('');
       setFilterCategory('All');
+      setStockStatus('All');
       setBulkItemsText('');
       toast.success(`Added ${items.length} new item(s) to ${selectedCategory}`);
       setActiveTab('inventory');
@@ -409,6 +439,7 @@ export default function App() {
       const item = inventory.find((i) => i.id === itemId);
       if (item) {
         setFilterCategory('All');
+        setStockStatus('All');
         setSearchQuery(itemId);
         if (activeTab === 'prices') return;
         setScannedReportItem(item);
@@ -435,8 +466,8 @@ export default function App() {
       if (result.sent) toast.success('Report accepted by Power Automate.');
       const date = new Date().toLocaleString();
       downloadCsv('low_stock_report', [
-        ['Item ID', 'Description', 'Status', 'Report Date'],
-        ...result.items.map((i) => [i.id, i.name, i.status, date]),
+        ['Item ID', 'Description', 'Category', 'Status', 'Report Date'],
+        ...result.items.map((i) => [i.id, i.name, i.category, i.status, date]),
       ]);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Report unavailable.');
@@ -445,11 +476,41 @@ export default function App() {
     }
   };
 
+  const cutoff = Date.now() - days * 86400000;
+  const visibleOrders = orderHistory.filter(
+    (o) => (orderStatus === 'All' || orderStatus === o.status) && (!days || Date.parse(o.date) >= cutoff),
+  );
   const handleGenerateOrderReport = () => {
-    if (!orderHistory.length) return toast.info('No orders in history.');
+    if (!visibleOrders.length) return toast.info('No matching orders.');
     downloadCsv('order_report', [
-      ['Order ID', 'Date', 'Item ID', 'Item Name', 'Supplier', 'Cost', 'Status'],
-      ...orderHistory.map((o) => [o.id, o.date, o.itemId, o.itemName, o.supplierName, o.cost, o.status]),
+      [
+        'Order ID',
+        'Record date',
+        'Item ID',
+        'Item Name',
+        'Supplier',
+        'Pieces',
+        'Total ($)',
+        'Price per piece ($)',
+        'Status',
+        'Ordered by',
+        'Restocked by',
+        'Restocked at',
+      ],
+      ...visibleOrders.map((o) => [
+        o.id,
+        o.date,
+        o.itemId,
+        o.itemName,
+        o.supplierName,
+        o.quantity,
+        o.cost == null ? '' : Number(o.cost).toFixed(2),
+        o.cost == null ? '' : Number((Number(o.cost) / o.quantity).toFixed(6)),
+        o.status,
+        o.orderedBy,
+        o.restockedBy,
+        o.restockedAt,
+      ]),
     ]);
   };
 
@@ -490,14 +551,45 @@ export default function App() {
   };
 
   const selectedReference = orderModal.priceReferences.findIndex(
-    (r) => r.supplierName === orderModal.supplierName && r.price.toString() === orderModal.cost,
+    (r) =>
+      r.supplierName === orderModal.supplierName &&
+      r.price.toString() === orderModal.cost &&
+      String(r.quantity) === orderModal.quantity,
   );
   const filteredInventory = inventory.filter(
     (item) =>
+      (activeTab === 'prices' || stockStatus === 'All' || item.status === stockStatus) &&
       (activeTab === 'prices' || filterCategory === 'All' || item.category === filterCategory) &&
       (item.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
         item.id.toLowerCase().includes(searchQuery.toLowerCase())),
   );
+
+  // A live update may move a checked row out of the current filter.
+  const selectedItemIds = new Set(filteredInventory.filter((i) => checkedItems.has(i.id)).map((i) => i.id));
+  const selectedOrderIds = new Set(visibleOrders.filter((o) => checkedOrders.has(o.id)).map((o) => o.id));
+  const eligible = filteredInventory.filter((i) => i.status !== 'Normal' && selectedItemIds.has(i.id));
+  const control = 'rounded border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700';
+  const exportPrices = () => {
+    const rows = filteredInventory.flatMap((item) =>
+      allPriceReferences
+        .filter((p) => p.itemId === item.id)
+        .map((p) => [
+          item.id,
+          item.name,
+          item.category,
+          p.supplierName,
+          p.quantity,
+          Number(p.price).toFixed(2),
+          Number((Number(p.price) / p.quantity).toFixed(6)),
+          p.updated,
+        ]),
+    );
+    if (!rows.length) return toast.info('No matching price references.');
+    downloadCsv('price_report', [
+      ['Item ID', 'Item', 'Category', 'Supplier', 'Pieces', 'Total ($)', 'Price per piece ($)', 'Updated'],
+      ...rows,
+    ]);
+  };
 
   if (isLoading) {
     return (
@@ -610,7 +702,7 @@ export default function App() {
               className="inline-flex justify-center mb-2 w-full sm:w-auto lg:mb-0 items-center gap-2 px-4 py-2 text-xs font-bold uppercase tracking-wider text-[#0055A4] bg-[#0055A4]/10 hover:bg-[#0055A4]/20 rounded-sm transition-colors border border-[#0055A4]/30 disabled:opacity-50"
             >
               <FileText className="w-4 h-4" />
-              {isProcessing ? 'Generating...' : 'Generate Report'}
+              {isProcessing ? 'Generating...' : 'Send low stock report'}
             </button>
           )}
           {activeTab === 'orders' && userRole === 'Admin' && (
@@ -642,7 +734,36 @@ export default function App() {
           )}
           {activeTab === 'inventory' ? (
             <div className="space-y-4">
-              {/* Search and Category Filter */}
+              <div className="flex flex-wrap gap-3 items-center">
+                <select
+                  className={control}
+                  aria-label="Stock status"
+                  value={stockStatus}
+                  onChange={(e) => setStockStatus(e.target.value)}
+                >
+                  {['All', 'Normal', 'Low Stock', 'Ordering'].map((status) => (
+                    <option key={status} value={status}>
+                      {status === 'All' ? 'All statuses' : status} (
+                      {inventory.filter((i) => status === 'All' || i.status === status).length})
+                    </option>
+                  ))}
+                </select>
+                <span className="text-sm text-slate-600">{filteredInventory.length} matching</span>
+                {userRole === 'Admin' && (
+                  <button
+                    className={control + ' sm:ml-auto'}
+                    disabled={!filteredInventory.length}
+                    onClick={() =>
+                      downloadCsv('inventory_report', [
+                        ['Item ID', 'Name', 'Category', 'Status'],
+                        ...filteredInventory.map((i) => [i.id, i.name, i.category, i.status]),
+                      ])
+                    }
+                  >
+                    Export filtered inventory
+                  </button>
+                )}
+              </div>
               <div className="flex flex-col sm:flex-row gap-4 justify-between items-start sm:items-center">
                 <div className="flex flex-wrap gap-2">
                   <button
@@ -702,6 +823,13 @@ export default function App() {
                       {selectedItemIds.size} items selected
                     </span>
                     <div className="flex flex-wrap gap-2">
+                      <button
+                        className="text-xs bg-emerald-700 text-white font-bold rounded px-3 py-2 disabled:opacity-50"
+                        disabled={!eligible.length}
+                        onClick={() => setReceiving(eligible)}
+                      >
+                        Batch restock ({eligible.length})
+                      </button>
                       <button
                         onClick={() =>
                           setRfqModal({ isOpen: true, selectedIds: Array.from(selectedItemIds) })
@@ -972,8 +1100,32 @@ export default function App() {
             </div>
           ) : activeTab === 'orders' && userRole === 'Admin' ? (
             <div className="space-y-6">
+              <div className="flex flex-wrap gap-3 items-center">
+                <select
+                  className={control}
+                  aria-label="Order status"
+                  value={orderStatus}
+                  onChange={(e) => setOrderStatus(e.target.value)}
+                >
+                  <option value="All">All orders</option>
+                  <option value="Pending">Pending orders</option>
+                  <option value="Completed">Completed orders</option>
+                </select>
+                <label className="text-sm">
+                  Record date{' '}
+                  <select className={control} value={days} onChange={(e) => setDays(Number(e.target.value))}>
+                    <option value={0}>All time</option>
+                    {[30, 90, 365].map((n) => (
+                      <option key={n} value={n}>
+                        Last {n} days
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <span className="text-sm text-slate-600">{visibleOrders.length} records in report</span>
+              </div>
               <Suspense fallback={<p>Loading charts…</p>}>
-                <OrderAnalysis orderHistory={orderHistory} />
+                <OrderAnalysis orderHistory={visibleOrders} />
               </Suspense>
 
               <div className="bg-white rounded-sm shadow-sm border border-slate-200 overflow-hidden">
@@ -984,10 +1136,8 @@ export default function App() {
                   </h2>
                 </div>
 
-                {orderHistory.length === 0 ? (
-                  <div className="p-12 text-center text-slate-500 font-mono text-sm">
-                    No orders have been placed.
-                  </div>
+                {visibleOrders.length === 0 ? (
+                  <div className="p-12 text-center text-slate-500 font-mono text-sm">No matching orders.</div>
                 ) : (
                   <>
                     {/* Bulk Actions Bar for Orders */}
@@ -1019,12 +1169,12 @@ export default function App() {
                                   type="checkbox"
                                   className="w-4 h-4 rounded-sm border-slate-300 text-[#0055A4] focus:ring-[#0055A4]"
                                   checked={
-                                    orderHistory.length > 0 &&
-                                    orderHistory.every((o) => selectedOrderIds.has(o.id))
+                                    visibleOrders.length > 0 &&
+                                    visibleOrders.every((o) => selectedOrderIds.has(o.id))
                                   }
                                   onChange={(e) => {
                                     if (e.target.checked) {
-                                      setSelectedOrderIds(new Set(orderHistory.map((o) => o.id)));
+                                      setSelectedOrderIds(new Set(visibleOrders.map((o) => o.id)));
                                     } else {
                                       setSelectedOrderIds(new Set());
                                     }
@@ -1041,7 +1191,7 @@ export default function App() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-200">
-                          {orderHistory.map((order) => (
+                          {visibleOrders.map((order) => (
                             <tr
                               key={order.id}
                               className={`hover:bg-slate-50 transition-colors ${selectedOrderIds.has(order.id) ? 'bg-slate-50' : ''}`}
@@ -1083,6 +1233,10 @@ export default function App() {
                                 </div>
                               </td>
                               <td className="p-5 text-sm text-slate-700 font-mono">
+                                <div className="text-xs">
+                                  {order.quantity} pcs{' '}
+                                  {order.cost != null && <>· ${unitPrice(order.cost, order.quantity)} / pc</>}
+                                </div>
                                 {order.cost != null ? `$${Number(order.cost).toFixed(2)}` : '-'}
                               </td>
                               <td className="p-5">
@@ -1119,7 +1273,7 @@ export default function App() {
 
                     {/* Mobile Cards for Orders */}
                     <div className="md:hidden space-y-3">
-                      {orderHistory.map((order) => (
+                      {visibleOrders.map((order) => (
                         <div
                           key={order.id}
                           className={`bg-white border border-slate-200 rounded-sm overflow-hidden shadow-sm ${selectedOrderIds.has(order.id) ? 'ring-1 ring-[#0055A4]' : ''}`}
@@ -1184,6 +1338,12 @@ export default function App() {
                                   Total Cost
                                 </div>
                                 <div className="text-sm font-mono font-black text-[#0055A4]">
+                                  <div className="text-xs">
+                                    {order.quantity} pcs{' '}
+                                    {order.cost != null && (
+                                      <>· ${unitPrice(order.cost, order.quantity)} / pc</>
+                                    )}
+                                  </div>
                                   {order.cost != null ? `$${Number(order.cost).toFixed(2)}` : '-'}
                                 </div>
                               </div>
@@ -1217,8 +1377,11 @@ export default function App() {
                     Price Reference Database
                   </h2>
                   <p className="text-sm text-slate-500 mt-2">
-                    Manage supplier pricing for all inventory items ahead of ordering.
+                    Enter a total for the selected number of pieces.
                   </p>
+                  <button className={control + ' mt-3'} onClick={exportPrices}>
+                    Generate price report
+                  </button>
                 </div>
                 <div className="flex items-center gap-2 w-full sm:w-auto">
                   <div className="relative w-full sm:w-64">
@@ -1280,7 +1443,8 @@ export default function App() {
                                         {ref.supplierName}
                                       </span>
                                       <span className="font-mono text-[#0055A4] font-black text-sm">
-                                        ${Number(ref.price).toFixed(2)}
+                                        <span>${Number(ref.price).toFixed(2)}</span> / {ref.quantity} pcs · $
+                                        {unitPrice(ref.price, ref.quantity)} per pc
                                       </span>
                                     </div>
                                   ))}
@@ -1293,9 +1457,11 @@ export default function App() {
                             </td>
                             <td className="p-5 align-top">
                               <form
+                                key={String(itemRefs[0]?.updated)}
                                 onSubmit={(e) => savePrice(e, item)}
-                                className="flex flex-col sm:flex-row gap-2"
+                                className="flex flex-wrap gap-2"
                               >
+                                <Pieces initial={itemRefs[0]?.quantity} />
                                 <input
                                   name="supplier"
                                   type="text"
@@ -1309,7 +1475,7 @@ export default function App() {
                                   type="number"
                                   step="0.01"
                                   min="0"
-                                  placeholder="Price ($)"
+                                  placeholder="Total ($)"
                                   defaultValue={itemRefs.length > 0 ? itemRefs[0].price : ''}
                                   required
                                   className="w-32 px-3 py-2.5 bg-white border border-slate-200 rounded-sm text-[10px] font-mono font-black focus:outline-none focus:ring-1 focus:ring-[#0055A4] focus:border-transparent placeholder:text-slate-300"
@@ -1335,7 +1501,7 @@ export default function App() {
                   {filteredInventory.map((item) => {
                     const itemRefs = allPriceReferences.filter((ref) => ref.itemId === item.id);
                     return (
-                      <div className="p-4 space-y-4">
+                      <div key={item.id} className="p-4 space-y-4">
                         <div>
                           <div className="text-[9px] font-mono font-black text-[#0055A4] uppercase tracking-widest mb-0.5">
                             {item.id}
@@ -1360,7 +1526,8 @@ export default function App() {
                                     {ref.supplierName}
                                   </span>
                                   <span className="font-mono text-[#0055A4] font-black text-xs">
-                                    ${Number(ref.price).toFixed(2)}
+                                    <span>${Number(ref.price).toFixed(2)}</span> / {ref.quantity} pcs · $
+                                    {unitPrice(ref.price, ref.quantity)} per pc
                                   </span>
                                 </div>
                               ))}
@@ -1376,7 +1543,12 @@ export default function App() {
                           <div className="text-[8px] font-black text-slate-400 uppercase tracking-widest mb-2">
                             Update Reference
                           </div>
-                          <form onSubmit={(e) => savePrice(e, item)} className="flex flex-col gap-2">
+                          <form
+                            key={String(itemRefs[0]?.updated)}
+                            onSubmit={(e) => savePrice(e, item)}
+                            className="flex flex-col gap-2"
+                          >
+                            <Pieces initial={itemRefs[0]?.quantity} />
                             <input
                               name="supplier"
                               type="text"
@@ -1391,7 +1563,7 @@ export default function App() {
                                 type="number"
                                 step="0.01"
                                 min="0"
-                                placeholder="Price ($)"
+                                placeholder="Total ($)"
                                 defaultValue={itemRefs.length > 0 ? itemRefs[0].price : ''}
                                 required
                                 className="flex-1 px-3 py-2.5 bg-white border border-slate-200 rounded-sm text-[10px] font-mono font-black focus:outline-none focus:ring-1 focus:ring-[#0055A4] focus:border-transparent placeholder:text-slate-300"
@@ -1542,11 +1714,23 @@ export default function App() {
           </div>
         )}
 
+        {receiving.length > 0 && userRole === 'Admin' && (
+          <Restock
+            items={receiving}
+            orders={orderHistory}
+            prices={allPriceReferences}
+            close={() => setReceiving([])}
+            refresh={fetchData}
+            done={() => {
+              setReceiving([]);
+              setSelectedItemIds(new Set());
+            }}
+          />
+        )}
         {developer && (
           <Developer
             close={() => setDeveloper(false)}
-            saved={(name, reset) => {
-              setAdminName(name);
+            saved={(_name, reset) => {
               if (reset) signOut();
             }}
           />
@@ -1807,6 +1991,7 @@ export default function App() {
                             ...prev,
                             supplierName: ref.supplierName,
                             cost: ref.price.toString(),
+                            quantity: String(ref.quantity),
                           }));
                         }
                       }}
@@ -1814,7 +1999,7 @@ export default function App() {
                       <option value="">Skip price / enter manually</option>
                       {orderModal.priceReferences.map((ref, index) => (
                         <option key={index} value={index}>
-                          {ref.supplierName} - ${ref.price}
+                          {ref.supplierName} - ${ref.price} / {ref.quantity} pcs
                         </option>
                       ))}
                     </select>
@@ -1840,9 +2025,13 @@ export default function App() {
                     required
                   />
                 </div>
+                <Pieces
+                  value={orderModal.quantity}
+                  onChange={(quantity) => setOrderModal((prev) => ({ ...prev, quantity }))}
+                />
                 <div>
                   <label className="block text-xs font-bold uppercase tracking-widest text-slate-500 mb-2">
-                    Cost of Purchase (optional)
+                    Total cost (optional)
                   </label>
                   <input
                     type="number"
@@ -1979,7 +2168,8 @@ export default function App() {
                       </h3>
                       <p className="text-sm text-slate-600 leading-relaxed">
                         Choose Order to record a purchase. Enter a supplier and optionally a price. Choose
-                        Restock when the delivery arrives.
+                        Restock when the delivery arrives. Select multiple items for batch restocking. Normal
+                        items are excluded.
                       </p>
                     </div>
                     <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm">
@@ -2004,8 +2194,8 @@ export default function App() {
                       </h3>
                       <p className="text-sm text-slate-600 leading-relaxed">
                         Navigate to the <strong>Orders</strong> tab to view the full purchase history,
-                        including supplier names and optional prices. Analyze the pie charts to understand
-                        order frequency and cost distribution over the last year.
+                        including supplier names and optional prices. Filter by status and record date to
+                        update the statistics, history and CSV report.
                       </p>
                     </div>
                     <div className="bg-slate-50 border border-slate-200 p-4 rounded-sm">

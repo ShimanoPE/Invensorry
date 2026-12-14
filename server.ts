@@ -4,8 +4,10 @@ import { Server } from 'socket.io';
 import { sql } from '@vercel/postgres';
 import path from 'path';
 import dotenv from 'dotenv';
-import { randomBytes, createHash, randomUUID, scryptSync } from 'node:crypto';
+import { randomBytes, createHash, randomUUID, scrypt } from 'node:crypto';
 
+import { promisify } from 'node:util';
+const deriveKey = promisify(scrypt);
 dotenv.config();
 
 const app = express();
@@ -98,6 +100,11 @@ async function initialize() {
         ADD COLUMN IF NOT EXISTS cost numeric, ADD COLUMN IF NOT EXISTS "previousStatus" text;
       ALTER TABLE inv_price_reference ADD COLUMN IF NOT EXISTS updated timestamptz DEFAULT now();
 
+      ALTER TABLE inv_sessions ADD COLUMN IF NOT EXISTS "adminName" text, ADD COLUMN IF NOT EXISTS revision text;
+      ALTER TABLE inv_orders ADD COLUMN IF NOT EXISTS quantity integer NOT NULL DEFAULT 1,
+        ADD COLUMN IF NOT EXISTS "orderedBy" text, ADD COLUMN IF NOT EXISTS "restockedBy" text,
+        ADD COLUMN IF NOT EXISTS "restockedAt" timestamptz;
+      ALTER TABLE inv_price_reference ADD COLUMN IF NOT EXISTS quantity integer NOT NULL DEFAULT 1;
       -- Leave legacy names intact, even when an existing installation contains duplicates.
       ALTER TABLE inv_items ADD COLUMN IF NOT EXISTS name_key text UNIQUE;
       IF to_regclass('inv_item_number') IS NULL THEN
@@ -132,20 +139,35 @@ async function settings() {
   return Object.fromEntries(rows.map((r) => [r.key, r.value])) as Record<string, string>;
 }
 
+type Account = { id: string; name: string; hash: string };
+function additional(cfg: Record<string, string>): Account[] {
+  return JSON.parse(cfg.extraAdmins || '[]');
+}
+async function matches(pin: string, encoded?: string) {
+  if (!encoded) return pin === process.env.INITIAL_ADMIN_PIN;
+  const [salt, hash] = encoded.split(':');
+  return ((await deriveKey(pin, salt, 32)) as Buffer).toString('hex') === hash;
+}
 app.post('/api/login', async (req, res) => {
   try {
     const { pin } = req.body;
-    const { adminHash, adminName } = await settings();
-    const [salt, hash] = adminHash?.split(':') || [];
-    if (
-      typeof pin !== 'string' ||
-      !/^\d{4}$/.test(pin) ||
-      (hash ? scryptSync(pin, salt, 32).toString('hex') !== hash : pin !== process.env.INITIAL_ADMIN_PIN)
-    )
+    const cfg = await settings();
+    let adminName = '';
+    if (typeof pin === 'string' && /^\d{4}$/.test(pin)) {
+      if (await matches(pin, cfg.adminHash)) adminName = cfg.adminName || 'Admin';
+      else
+        for (const account of additional(cfg)) {
+          if (await matches(pin, account.hash)) {
+            adminName = account.name;
+            break;
+          }
+        }
+    }
+    if (!adminName)
       return res.status(401).json({ error: 'Incorrect admin PIN or initial PIN not configured.' });
     const token = randomBytes(32).toString('hex');
     await sql`DELETE FROM inv_sessions WHERE expires <= now()`;
-    await sql`INSERT INTO inv_sessions VALUES (${digest(token)}, now() + interval '8 hours')`;
+    await sql`INSERT INTO inv_sessions (token,expires,"adminName",revision) VALUES (${digest(token)}, now() + interval '8 hours',${adminName},${cfg.revision ?? null})`;
     res.json({ token, adminName: adminName || 'Admin' });
   } catch {
     res.status(500).json({ error: 'Admin login failed.' });
@@ -176,6 +198,7 @@ app.post('/api/developer', async (req, res) => {
       return res.status(403).json({ error: 'Invalid developer PIN or DEVELOPER_PIN not configured.' });
     if (!['save', 'unlock', 'test'].includes(action))
       return res.status(400).json({ error: 'Unknown developer action.' });
+    let reset = false;
     if (action === 'save') {
       if (
         typeof adminName !== 'string' ||
@@ -190,11 +213,53 @@ app.post('/api/developer', async (req, res) => {
         return res.status(400).json({ error: 'Enter a Microsoft Power Automate HTTPS trigger URL.' });
       const changes: Record<string, string> = { adminName: adminName.trim(), adminEmail };
       if (flowUrl) changes.flowUrl = flowUrl;
-      if (adminPin) {
-        const salt = randomBytes(16).toString('hex');
-        changes.adminHash = salt + ':' + scryptSync(String(adminPin), salt, 32).toString('hex');
+      const old = await settings();
+      const previous = additional(old);
+      const requested = req.body.admins === undefined ? previous : req.body.admins;
+      if (!Array.isArray(requested)) return res.status(400).json({ error: 'Invalid admin list.' });
+      const names = new Set([changes.adminName.toLowerCase()]);
+      const admins: Account[] = [];
+      const changedPins = new Map<string, string>();
+      if (adminPin) changedPins.set('primary', adminPin);
+      for (const entry of requested) {
+        const existing = previous.find((a) => a.id === entry?.id);
+        const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
+        if (
+          !name ||
+          name.length > 60 ||
+          names.has(name.toLowerCase()) ||
+          (entry.id && (!existing || admins.some((a) => a.id === entry.id))) ||
+          ((!existing || entry.pin) && (typeof entry.pin !== 'string' || !/^\d{4}$/.test(entry.pin)))
+        )
+          return res.status(400).json({ error: 'Use unique names and a four-digit PIN for each new admin.' });
+        names.add(name.toLowerCase());
+        const id = existing?.id || randomUUID();
+        if (entry.pin) changedPins.set(id, entry.pin);
+        admins.push({ id, name, hash: existing?.hash || '' });
       }
-      await sql`WITH revoked AS (DELETE FROM inv_sessions WHERE ${!!adminPin}::boolean)
+      const accounts = [{ id: 'primary', hash: old.adminHash }, ...admins];
+      for (const [id, value] of changedPins) {
+        for (const other of accounts) {
+          if (
+            other.id !== id &&
+            (changedPins.has(other.id)
+              ? changedPins.get(other.id) === value
+              : await matches(value, other.hash))
+          )
+            return res.status(400).json({ error: 'Each admin needs a different PIN.' });
+        }
+        const salt = randomBytes(16).toString('hex');
+        accounts.find((a) => a.id === id)!.hash =
+          salt + ':' + ((await deriveKey(value, salt, 32)) as Buffer).toString('hex');
+      }
+      if (adminPin) changes.adminHash = accounts[0].hash;
+      changes.extraAdmins = JSON.stringify(admins);
+      reset =
+        !!adminPin ||
+        changes.adminName !== (old.adminName || 'Admin') ||
+        changes.extraAdmins !== JSON.stringify(previous);
+      if (reset) changes.revision = randomUUID();
+      await sql`WITH revoked AS (DELETE FROM inv_sessions WHERE ${reset}::boolean)
         INSERT INTO inv_settings (key,value) SELECT key,value FROM jsonb_each_text(${JSON.stringify(changes)}::jsonb)
         ON CONFLICT (key) DO UPDATE SET value=excluded.value`;
     }
@@ -202,19 +267,19 @@ app.post('/api/developer', async (req, res) => {
       try {
         await notify('test', []);
       } catch (error) {
-        return res
-          .status(502)
-          .json({
-            error:
-              error instanceof FlowError
-                ? error.message
-                : 'Could not reach Power Automate. Check the saved URL and try again.',
-          });
+        return res.status(502).json({
+          error:
+            error instanceof FlowError
+              ? error.message
+              : 'Could not reach Power Automate. Check the saved URL and try again.',
+        });
       }
     }
     const cfg = await settings();
     res.json({
       adminName: cfg.adminName || 'Admin',
+      reset,
+      admins: additional(cfg).map(({ id, name }) => ({ id, name })),
       adminEmail: cfg.adminEmail || '',
       configured: !!(cfg.flowUrl || process.env.POWER_AUTOMATE_URL),
     });
@@ -301,8 +366,11 @@ app.use('/api', async (req, res, next) => {
   try {
     if (!req.get('Authorization')) return res.status(401).json({ error: 'Admin login required.' });
     const token = digest(req.get('Authorization')!);
-    const { rows } = await sql`SELECT token FROM inv_sessions WHERE token=${token} AND expires>now()`;
+    const { rows } =
+      await sql`SELECT token,"adminName" FROM inv_sessions WHERE token=${token} AND expires>now()
+      AND revision IS NOT DISTINCT FROM (SELECT value FROM inv_settings WHERE key='revision')`;
     if (!rows.length) return res.status(401).json({ error: 'Sign in as admin again.' });
+    res.locals.actor = rows[0].adminName || 'Admin';
     if (req.path === '/logout') {
       await sql`DELETE FROM inv_sessions WHERE token=${token}`;
       return res.json({ ok: true });
@@ -313,27 +381,73 @@ app.use('/api', async (req, res, next) => {
   }
 });
 
-app.post('/api/inventory', async (req, res) => {
+function validQuantity(n: number) {
+  return Number.isInteger(n) && n > 0 && n <= 2147483647;
+}
+
+app.post(['/api/inventory', '/api/inventory/bulk-restock'], async (req, res) => {
   try {
-    const { id, status, expectedStatus, orderId } = req.body;
-    if (status !== 'Normal' || !['Ordering', 'Low Stock'].includes(expectedStatus))
-      return res.status(400).json({ error: 'Select a low-stock or ordered item to restock.' });
-    const { rows } = await sql`WITH restocked AS (
-      UPDATE inv_items i SET status='Normal' WHERE i.id=${id} AND i.status=${expectedStatus}
-        AND (i.status<>'Ordering' OR
-          CASE WHEN ${orderId ?? null}::text IS NULL THEN
-            NOT EXISTS (SELECT FROM inv_orders WHERE "itemId"=i.id AND status='Pending')
-          ELSE EXISTS (SELECT FROM inv_orders WHERE "itemId"=i.id AND status='Pending' AND id=${orderId ?? null})
-          END)
-        RETURNING id
-    ), completed AS (
-      UPDATE inv_orders SET status='Completed' WHERE "itemId" IN (SELECT id FROM restocked) AND status='Pending'
-    ) SELECT id FROM restocked`;
+    const entries = req.body.status === 'Normal' ? [req.body] : req.body.items;
+    if (
+      !Array.isArray(entries) ||
+      !entries.length ||
+      new Set(entries.map((e) => e?.id)).size !== entries.length ||
+      entries.some(
+        (e) =>
+          typeof e?.id !== 'string' ||
+          !['Ordering', 'Low Stock'].includes(e.expectedStatus) ||
+          (e.quantity !== undefined && !validQuantity(e.quantity)) ||
+          (e.cost != null && !validMoney(e.cost)) ||
+          (e.supplierName != null &&
+            (typeof e.supplierName !== 'string' || e.supplierName.trim().length > 255)),
+      )
+    )
+      return res
+        .status(400)
+        .json({ error: 'Check selected items, whole piece counts and non-negative totals (two decimals).' });
+    const input = entries.map((e) => ({
+      id: e.id,
+      expected: e.expectedStatus,
+      pending: e.orderId || null,
+      receipt: randomUUID(),
+      supplier: e.supplierName?.trim() || null,
+      qty: e.quantity,
+      total: e.cost,
+    }));
+    const actor = res.locals.actor;
+    const { rows } = await sql`WITH requested AS (
+    SELECT * FROM jsonb_to_recordset(${JSON.stringify(input)}::jsonb)
+      AS x(id text,expected text,pending text,receipt text,supplier text,qty integer,total numeric)
+  ), eligible AS (
+    SELECT i.name,r.* FROM requested r JOIN inv_items i ON i.id=r.id AND i.status=r.expected
+    WHERE (SELECT array_agg(o.id::text) FROM inv_orders o WHERE o."itemId"=i.id AND o.status='Pending')
+      IS NOT DISTINCT FROM CASE WHEN r.pending IS NOT NULL THEN ARRAY[r.pending] END
+    ORDER BY i.id FOR UPDATE OF i
+  ), received AS (
+    UPDATE inv_items i SET status='Normal' FROM eligible e
+    WHERE i.id=e.id AND (SELECT count(*) FROM eligible)=${entries.length}
+    RETURNING e.*
+  ), completed AS (
+    UPDATE inv_orders o SET status='Completed',"restockedAt"=now(),"restockedBy"=${actor},
+      quantity=coalesce(r.qty,o.quantity), cost=coalesce(r.total,o.cost),"supplierName"=coalesce(r.supplier,o."supplierName")
+    FROM received r WHERE o.id=r.pending AND o.status='Pending' RETURNING o.*
+  ), direct AS (
+    INSERT INTO inv_orders(id,"itemId","itemName",date,status,"supplierName",cost,quantity,"restockedAt","restockedBy")
+    SELECT receipt,id,name,${new Date().toISOString()},'Completed',supplier,total,coalesce(qty,1),now(),${actor}
+    FROM received WHERE pending IS NULL RETURNING *
+  ), purchases AS (SELECT * FROM completed UNION ALL SELECT * FROM direct),
+  prices AS (
+    INSERT INTO inv_price_reference("itemId","supplierName",price,quantity)
+    SELECT p."itemId",p."supplierName",p.cost,p.quantity FROM purchases p JOIN received r ON r.id=p."itemId"
+    WHERE r.total IS NOT NULL AND p."supplierName" IS NOT NULL
+    ON CONFLICT ("itemId","supplierName") DO UPDATE SET price=excluded.price,quantity=excluded.quantity,updated=now()
+  ) SELECT id FROM purchases`;
     if (!rows.length)
-      return res.status(409).json({ error: 'Stock changed. Check the latest status before restocking.' });
+      return res.status(409).json({ error: 'Stock changed. Refresh and reselect items before restocking.' });
     io.emit('inventory-updated');
-    res.json({ ok: true });
-  } catch {
+    res.json({ ok: true, count: rows.length });
+  } catch (error) {
+    console.error('Restock failed', error);
     res.status(500).json({ error: 'Restock failed.' });
   }
 });
@@ -359,12 +473,10 @@ async function deleteItems(req: express.Request, res: express.Response) {
       AND NOT EXISTS (SELECT FROM inv_orders WHERE status='Pending' AND "itemId" IN (SELECT id FROM chosen))
       RETURNING id`;
     if (!rows.length)
-      return res
-        .status(409)
-        .json({
-          error:
-            'Nothing deleted. Check for missing items or pending orders. Complete or cancel pending orders first.',
-        });
+      return res.status(409).json({
+        error:
+          'Nothing deleted. Check for missing items or pending orders. Complete or cancel pending orders first.',
+      });
     io.emit('inventory-updated');
     res.json({ ok: true });
   } catch {
@@ -442,7 +554,7 @@ app.get('/api/power-automate/data', async (req, res) => {
   try {
     const { rows: inventory } = await sql`SELECT id,name,category,status FROM inv_items`;
     const { rows: orders } =
-      await sql`SELECT id,"itemName","itemId",date,status,"supplierName",cost FROM inv_orders ORDER BY date DESC`;
+      await sql`SELECT id,"itemName","itemId",date,status,"supplierName",cost,quantity FROM inv_orders ORDER BY date DESC`;
     res.json({ inventory, orders });
   } catch (error) {
     console.error('Error fetching data for Power Automate:', error);
@@ -487,16 +599,20 @@ function validMoney(value: unknown) {
 }
 
 app.post('/api/orders', async (req, res) => {
-  const { itemId, supplierName, cost, expectedStatus } = req.body;
+  const { itemId, supplierName, cost, expectedStatus, quantity = 1 } = req.body;
   if (
     typeof supplierName !== 'string' ||
     !supplierName.trim() ||
     supplierName.trim().length > 255 ||
+    !validQuantity(quantity) ||
     (cost != null && !validMoney(cost))
   )
     return res
       .status(400)
-      .json({ error: 'Enter a supplier and an optional non-negative cost with up to two decimals.' });
+      .json({
+        error:
+          'Enter a supplier, a positive whole quantity and optionally a non-negative total with up to two decimals.',
+      });
   try {
     const { rows } = await sql`WITH previous AS (
       SELECT id,status FROM inv_items WHERE id=${itemId} AND status IN ('Normal','Low Stock')
@@ -504,12 +620,12 @@ app.post('/api/orders', async (req, res) => {
     ), changed AS (
       UPDATE inv_items i SET status='Ordering' FROM previous p WHERE i.id=p.id RETURNING i.id,i.name,p.status
     ), purchase AS (
-      INSERT INTO inv_orders (id,"itemName","itemId",date,status,"supplierName",cost,"previousStatus")
-      SELECT ${randomUUID()},name,id,${new Date().toISOString()},'Pending',${supplierName.trim()},${cost ?? null},status FROM changed RETURNING *
+      INSERT INTO inv_orders (id,"itemName","itemId",date,status,"supplierName",cost,"previousStatus",quantity,"orderedBy")
+      SELECT ${randomUUID()},name,id,${new Date().toISOString()},'Pending',${supplierName.trim()},${cost ?? null},status,${quantity},${res.locals.actor} FROM changed RETURNING *
     ), reference AS (
-      INSERT INTO inv_price_reference ("itemId","supplierName",price)
-      SELECT "itemId","supplierName",cost FROM purchase WHERE cost IS NOT NULL
-      ON CONFLICT ("itemId","supplierName") DO UPDATE SET price=excluded.price, updated=now()
+      INSERT INTO inv_price_reference ("itemId","supplierName",price,quantity)
+      SELECT "itemId","supplierName",cost,quantity FROM purchase WHERE cost IS NOT NULL
+      ON CONFLICT ("itemId","supplierName") DO UPDATE SET price=excluded.price, quantity=excluded.quantity, updated=now()
     ) SELECT * FROM purchase`;
     if (!rows.length)
       return res
@@ -639,19 +755,23 @@ app.get('/api/price-reference/:itemId', async (req, res) => {
 
 app.post('/api/price-reference', async (req, res) => {
   try {
-    const { itemId, supplierName, price } = req.body;
+    const { itemId, supplierName, price, quantity = 1 } = req.body;
     if (
       typeof supplierName !== 'string' ||
       !supplierName.trim() ||
       supplierName.trim().length > 255 ||
+      !validQuantity(quantity) ||
       !validMoney(price)
     )
       return res
         .status(400)
-        .json({ error: 'Enter a supplier and non-negative price with up to two decimals.' });
-    const { rows } = await sql`INSERT INTO inv_price_reference ("itemId","supplierName",price)
-      SELECT id,${supplierName.trim()},${price} FROM inv_items WHERE id=${itemId}
-      ON CONFLICT ("itemId","supplierName") DO UPDATE SET price=excluded.price, updated=now() RETURNING "itemId"`;
+        .json({
+          error:
+            'Enter a supplier, a positive whole quantity and a non-negative total with up to two decimals.',
+        });
+    const { rows } = await sql`INSERT INTO inv_price_reference ("itemId","supplierName",price,quantity)
+      SELECT id,${supplierName.trim()},${price},${quantity} FROM inv_items WHERE id=${itemId}
+      ON CONFLICT ("itemId","supplierName") DO UPDATE SET price=excluded.price, quantity=excluded.quantity, updated=now() RETURNING "itemId"`;
     if (!rows.length) return res.status(409).json({ error: 'Item no longer exists.' });
     io.emit('inventory-updated');
     res.json({ message: 'Price reference saved successfully' });

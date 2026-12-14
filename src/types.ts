@@ -14,13 +14,19 @@ export type Order = {
   date: string;
   status: 'Pending' | 'Completed';
   supplierName?: string;
-  cost?: number;
+  cost?: number | null;
+  quantity: number;
+  orderedBy?: string;
+  restockedBy?: string;
+  restockedAt?: string;
 };
 
 export type PriceReference = {
   itemId: string;
   supplierName: string;
   price: number;
+  quantity: number;
+  updated?: string;
 };
 
 export type Supplier = {

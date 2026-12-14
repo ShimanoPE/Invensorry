@@ -1,118 +1,95 @@
-import { PieChart, Pie, Cell, Tooltip, Legend, ResponsiveContainer } from 'recharts';
-import { BarChart3, PieChart as PieChartIcon } from 'lucide-react';
 import type { Order } from '../types';
 
-export default function OrderAnalysis({ orderHistory }: { orderHistory: Order[] }) {
-  // Calculate Order Analysis Data
-  const oneYearAgo = new Date();
-  oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
-  const recentOrders = orderHistory.filter((o) => {
-    const d = new Date(o.date);
-    return !isNaN(d.getTime()) ? d >= oneYearAgo : true; // Fallback if date parsing fails
-  });
-
-  const frequencyData: { name: string; value: number }[] = [];
-  const costData: { name: string; value: number }[] = [];
-
-  const grouped = recentOrders.reduce((acc: Record<string, { count: number; cost: number }>, order) => {
-    if (!acc[order.itemName]) acc[order.itemName] = { count: 0, cost: 0 };
-    acc[order.itemName].count += 1;
-    acc[order.itemName].cost += Number(order.cost) || 0;
-    return acc;
-  }, Object.create(null));
-
-  Object.entries(grouped as Record<string, { count: number; cost: number }>).forEach(([name, data]) => {
-    frequencyData.push({ name, value: data.count });
-    if (data.cost > 0) {
-      costData.push({ name, value: data.cost });
-    }
-  });
-
-  const COLORS = ['#0088FE', '#00C49F', '#FFBB28', '#FF8042', '#8884d8', '#f26a8d', '#0055A4', '#e11d48'];
-
-  return recentOrders.length ? (
-    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-      <div className="bg-white rounded-sm shadow-sm border border-slate-200 p-6">
-        <h3 className="text-sm font-black uppercase tracking-widest text-slate-900 flex items-center gap-2 mb-6">
-          <BarChart3 className="w-4 h-4 text-[#0055A4]" />
-          Order Frequency (Last 1 Year)
-        </h3>
-        <div className="h-64">
-          <ResponsiveContainer width="100%" height="100%">
-            <PieChart>
-              <Pie
-                data={frequencyData}
-                cx="50%"
-                cy="50%"
-                innerRadius={60}
-                outerRadius={80}
-                paddingAngle={5}
-                isAnimationActive={false}
-                dataKey="value"
-                label={({ percent, value }) => `${value} (${(percent * 100).toFixed(0)}%)`}
-              >
-                {frequencyData.map((entry, index) => (
-                  <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                ))}
-              </Pie>
-              <Tooltip
-                formatter={(value: number) => [`${value} orders`, 'Frequency']}
-                contentStyle={{
-                  borderRadius: '4px',
-                  border: '1px solid #e2e8f0',
-                  fontSize: '12px',
-                  fontFamily: 'monospace',
-                }}
-              />
-              <Legend wrapperStyle={{ fontSize: '12px' }} />
-            </PieChart>
-          </ResponsiveContainer>
+const money = (cents: number) =>
+  '$' + (cents / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function rank(orders: Order[], key: (o: Order) => string, amount: (o: Order) => number) {
+  const groups = new Map<string, number>();
+  for (const o of orders) groups.set(key(o), (groups.get(key(o)) ?? 0) + amount(o));
+  return [...groups].sort((a, b) => b[1] - a[1]).slice(0, 5);
+}
+function Ranking({
+  title,
+  rows,
+  currency = false,
+}: {
+  title: string;
+  rows: [string, number][];
+  currency?: boolean;
+}) {
+  return (
+    <section className="bg-white border border-slate-200 p-5 rounded space-y-4">
+      <h3 className="text-sm font-bold text-slate-800">{title}</h3>
+      {!rows.length && <p className="text-sm text-slate-500">No priced purchases in this selection.</p>}
+      {rows.map(([label, value]) => (
+        <div key={label}>
+          <div className="flex justify-between gap-3 text-sm mb-1">
+            <span className="break-all">{label}</span>
+            <strong className="tabular-nums">{currency ? money(value) : value.toLocaleString()}</strong>
+          </div>
+          <div className="h-2 bg-slate-100 rounded">
+            <div
+              className={'h-full rounded ' + (currency ? 'bg-teal-600' : 'bg-[#0055A4]')}
+              style={{ width: (100 * value) / (rows[0][1] || 1) + '%' }}
+            />
+          </div>
         </div>
+      ))}
+    </section>
+  );
+}
+export default function OrderAnalysis({ orderHistory: orders }: { orderHistory: Order[] }) {
+  if (!orders.length) return null;
+  const priced = orders.filter((o) => o.cost != null);
+  const cents = (o: Order) => Math.round(Number(o.cost) * 100);
+  const cards = ['Completed', 'Pending'].map((status) => {
+    const group = orders.filter((o) => o.status === status);
+    const known = group.filter((o) => o.cost != null);
+    return [
+      status === 'Completed' ? 'Completed spend' : 'Pending value',
+      known.length ? money(known.reduce((n, o) => n + cents(o), 0)) : '—',
+      group.length + ' records · ' + known.length + ' priced',
+    ];
+  });
+  cards.push(
+    [
+      'Total pieces',
+      orders.reduce((n, o) => n + o.quantity, 0).toLocaleString(),
+      orders.length + ' purchase records',
+    ],
+    [
+      'Price coverage',
+      Math.round((priced.length / orders.length) * 100) + '%',
+      orders.length - priced.length + ' missing prices',
+    ],
+  );
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        {cards.map(([title, value, note]) => (
+          <div key={title} className="p-4 bg-white border border-slate-200 rounded">
+            <h3 className="text-sm font-semibold text-slate-600">{title}</h3>
+            <p className="font-bold text-xl sm:text-2xl text-[#0055A4] my-2 tabular-nums break-all">
+              {value}
+            </p>
+            <p className="text-xs text-slate-500">{note}</p>
+          </div>
+        ))}
       </div>
-
-      <div className="bg-white rounded-sm shadow-sm border border-slate-200 p-6">
-        <h3 className="text-sm font-black uppercase tracking-widest text-slate-900 flex items-center gap-2 mb-6">
-          <PieChartIcon className="w-4 h-4 text-emerald-500" />
-          Cost Analysis (Last 1 Year)
-        </h3>
-        <div className="h-64">
-          {costData.length > 0 ? (
-            <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
-                <Pie
-                  data={costData}
-                  cx="50%"
-                  cy="50%"
-                  innerRadius={60}
-                  outerRadius={80}
-                  paddingAngle={5}
-                  isAnimationActive={false}
-                  dataKey="value"
-                  label={({ percent, value }) => `$${value.toFixed(2)} (${(percent * 100).toFixed(0)}%)`}
-                >
-                  {costData.map((entry, index) => (
-                    <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                  ))}
-                </Pie>
-                <Tooltip
-                  formatter={(value: number) => [`$${value.toFixed(2)}`, 'Cost']}
-                  contentStyle={{
-                    borderRadius: '4px',
-                    border: '1px solid #e2e8f0',
-                    fontSize: '12px',
-                    fontFamily: 'monospace',
-                  }}
-                />
-                <Legend wrapperStyle={{ fontSize: '12px' }} />
-              </PieChart>
-            </ResponsiveContainer>
-          ) : (
-            <div className="h-full flex items-center justify-center text-slate-400 text-sm font-mono">
-              No cost data available.
-            </div>
+      <div className="grid md:grid-cols-2 gap-3">
+        <Ranking
+          title="Top items by pieces"
+          rows={rank(
+            orders,
+            (o) => o.itemName + ' · ' + o.itemId,
+            (o) => o.quantity,
           )}
-        </div>
+        />
+        <Ranking
+          title="Top suppliers by recorded value"
+          rows={rank(priced, (o) => o.supplierName || 'Unspecified', cents)}
+          currency
+        />
       </div>
     </div>
-  ) : null;
+  );
 }

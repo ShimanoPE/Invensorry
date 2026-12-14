@@ -56,7 +56,13 @@ export const api = {
     token = '';
   },
   developer(data: unknown) {
-    return post<{ adminName: string; adminEmail: string; configured: boolean }>('/api/developer', data);
+    return post<{
+      adminName: string;
+      adminEmail: string;
+      configured: boolean;
+      reset: boolean;
+      admins: { id: string; name: string }[];
+    }>('/api/developer', data);
   },
   report(event: 'manual' | 'weekly') {
     return post<{ sent: boolean; items?: InventoryItem[]; error?: string }>('/api/send-report', { event });
@@ -73,9 +79,22 @@ export const api = {
   restock(item: InventoryItem, orderId?: string) {
     return post('/api/inventory', { id: item.id, status: 'Normal', expectedStatus: item.status, orderId });
   },
+  restockBatch(
+    items: {
+      id: string;
+      expectedStatus: string;
+      orderId?: string;
+      quantity: number;
+      supplierName: string;
+      cost?: number;
+    }[],
+  ) {
+    return post('/api/inventory/bulk-restock', { items });
+  },
   addOrder(
     order: Pick<Order, 'itemId' | 'cost'> & {
       supplierName: string;
+      quantity?: number;
       expectedStatus?: InventoryItem['status'];
     },
   ) {
@@ -96,8 +115,8 @@ export const api = {
   getAllPriceReferences() {
     return request<PriceReference[]>('/api/price-reference');
   },
-  savePriceReference(itemId: string, supplierName: string, price: number) {
-    return post('/api/price-reference', { itemId, supplierName, price });
+  savePriceReference(itemId: string, supplierName: string, price: number, quantity = 1) {
+    return post('/api/price-reference', { itemId, supplierName, price, quantity });
   },
   getSuppliers() {
     return request<Supplier[]>('/api/suppliers');
