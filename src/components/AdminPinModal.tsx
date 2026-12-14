@@ -1,47 +1,54 @@
+import { api } from '../services/api';
 import React, { useState, useEffect } from 'react';
 import { X, Lock, Delete } from 'lucide-react';
 
 interface AdminPinModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: (name: string) => void;
 }
 
 export function AdminPinModal({ isOpen, onClose, onSuccess }: AdminPinModalProps) {
   const [pin, setPin] = useState('');
-  const [error, setError] = useState(false);
+  const [error, setError] = useState('');
 
   useEffect(() => {
     if (isOpen) {
       setPin('');
-      setError(false);
+      setError('');
     }
   }, [isOpen]);
 
   useEffect(() => {
-    if (pin.length === 4) {
-      if (pin === '4334') {
-        onSuccess();
-      } else {
-        setError(true);
-        setTimeout(() => {
+    if (!isOpen || pin.length !== 4) return;
+    let active = true;
+    api
+      .login(pin)
+      .then((data) => {
+        if (!active) return;
+        api.authorize(data.token);
+        onSuccess(data.adminName);
+      })
+      .catch((err) => {
+        if (active) {
+          setError(err.message);
           setPin('');
-          setError(false);
-        }, 500);
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pin]);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [pin, isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key >= '0' && e.key <= '9') {
-        setPin(prev => (prev.length < 4 ? prev + e.key : prev));
+        setPin((prev) => (prev.length < 4 ? prev + e.key : prev));
       } else if (e.key === 'Backspace') {
-        setPin(prev => prev.slice(0, -1));
-        setError(false);
+        setPin((prev) => prev.slice(0, -1));
+        setError('');
       } else if (e.key === 'Escape') {
         onClose();
       }
@@ -56,19 +63,19 @@ export function AdminPinModal({ isOpen, onClose, onSuccess }: AdminPinModalProps
 
   const handlePadClick = (num: string) => {
     if (pin.length < 4) {
-      setPin(prev => prev + num);
+      setPin((prev) => prev + num);
     }
   };
 
   const handleDelete = () => {
-    setPin(prev => prev.slice(0, -1));
-    setError(false);
+    setPin((prev) => prev.slice(0, -1));
+    setError('');
   };
 
   return (
     <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-50 p-4">
       <div className="bg-white border border-slate-200 rounded-sm shadow-2xl max-w-sm w-full p-8 relative text-center">
-        <button 
+        <button
           onClick={onClose}
           className="absolute top-4 right-4 text-slate-500 hover:text-slate-700 transition-colors"
         >
@@ -78,15 +85,17 @@ export function AdminPinModal({ isOpen, onClose, onSuccess }: AdminPinModalProps
           <Lock className="w-8 h-8 text-[#0055A4]" />
         </div>
         <h2 className="text-xl font-black uppercase tracking-widest text-slate-900 mb-2">Admin Access</h2>
-        <p className="text-sm text-slate-500 mb-6">Enter PIN to switch to Admin role.</p>
-        
+        <p className="text-sm text-slate-500 mb-6">{error || 'Enter PIN to switch to Admin role.'}</p>
+
         <div className="flex justify-center gap-3 mb-8">
           {[0, 1, 2, 3].map((i) => (
-            <div 
-              key={i} 
+            <div
+              key={i}
               className={`w-4 h-4 rounded-full border-2 transition-colors ${
-                pin.length > i 
-                  ? error ? 'bg-rose-500 border-rose-500' : 'bg-[#0055A4] border-[#0055A4]' 
+                pin.length > i
+                  ? error
+                    ? 'bg-rose-500 border-rose-500'
+                    : 'bg-[#0055A4] border-[#0055A4]'
                   : 'border-slate-300 bg-transparent'
               }`}
             />

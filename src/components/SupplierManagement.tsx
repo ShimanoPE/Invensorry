@@ -15,15 +15,16 @@ export const SupplierManagement: React.FC<SupplierManagementProps> = ({ supplier
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newSupplier.name || !newSupplier.email || isProcessing) return;
+    if (isProcessing) return;
+    if (!newSupplier.name.trim()) return toast.error('Enter a supplier name.');
     setIsProcessing(true);
     try {
-      await api.saveSupplier({ id: Math.random().toString(36).substring(2, 9), ...newSupplier });
+      await api.saveSupplier(newSupplier);
       setNewSupplier({ name: '', email: '' });
       onUpdate();
       toast.success('Supplier added successfully');
     } catch (error) {
-      toast.error('Failed to add supplier');
+      toast.error(error instanceof Error ? error.message : 'Failed to add supplier');
     } finally {
       setIsProcessing(false);
     }
@@ -53,21 +54,25 @@ export const SupplierManagement: React.FC<SupplierManagementProps> = ({ supplier
       </div>
       <div className="p-6 space-y-6">
         <form onSubmit={handleAdd} className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <input 
+          <input
             type="text"
+            required
+            maxLength={255}
             placeholder="Supplier Name"
             value={newSupplier.name}
-            onChange={(e) => setNewSupplier({...newSupplier, name: e.target.value})}
-            className="px-3 py-2 border border-slate-300 rounded-sm text-sm"
+            onChange={(e) => setNewSupplier({ ...newSupplier, name: e.target.value })}
+            className="min-w-0 px-3 py-2 border border-slate-300 rounded-sm text-sm"
           />
-          <input 
+          <input
             type="email"
+            required
+            maxLength={255}
             placeholder="Email Address"
             value={newSupplier.email}
-            onChange={(e) => setNewSupplier({...newSupplier, email: e.target.value})}
-            className="px-3 py-2 border border-slate-300 rounded-sm text-sm"
+            onChange={(e) => setNewSupplier({ ...newSupplier, email: e.target.value })}
+            className="min-w-0 px-3 py-2 border border-slate-300 rounded-sm text-sm"
           />
-          <button 
+          <button
             type="submit"
             disabled={isProcessing}
             className="px-4 py-2 bg-[#0055A4] text-white font-black uppercase tracking-widest rounded-sm text-xs hover:bg-[#004488]"
@@ -77,13 +82,21 @@ export const SupplierManagement: React.FC<SupplierManagementProps> = ({ supplier
         </form>
 
         <div className="space-y-2">
-          {suppliers.map(s => (
-            <div key={s.id} className="flex justify-between items-center p-3 bg-slate-50 border border-slate-200 rounded-sm">
-              <div>
+          {suppliers.map((s) => (
+            <div
+              key={s.id}
+              className="flex justify-between items-center p-3 bg-slate-50 border border-slate-200 rounded-sm"
+            >
+              <div className="min-w-0 break-words">
                 <div className="text-sm font-bold">{s.name}</div>
                 <div className="text-xs text-slate-500 font-mono">{s.email}</div>
               </div>
-              <button onClick={() => handleDelete(s.id)} className="text-red-500 hover:text-red-700">
+              <button
+                disabled={isProcessing}
+                aria-label={`Delete supplier ${s.name}`}
+                onClick={() => handleDelete(s.id)}
+                className="text-red-500 hover:text-red-700"
+              >
                 <Trash2 className="w-4 h-4" />
               </button>
             </div>

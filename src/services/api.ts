@@ -1,148 +1,111 @@
-import { InventoryItem, Order, PriceReference } from '../types';
+import type { InventoryItem, Order, PriceReference, Supplier } from '../types';
 
-// Helper to safely parse JSON from a response and throw on error
-const safeJson = async (response: Response) => {
-  const contentType = response.headers.get('content-type');
-  let data: any = null;
-  
-  if (contentType && contentType.includes('application/json')) {
-    data = await response.json();
-  } else {
-    const text = await response.text();
-    data = { error: text || `Server error (${response.status})` };
+let token = '';
+let ready: Promise<{ realtime: boolean }> | undefined;
+let onExpired: (() => void) | undefined;
+
+async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const session = token;
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(30000),
+    ...init,
+    headers: { ...init.headers, ...(session ? { Authorization: session } : {}) },
+  });
+  if (response.status === 401 && session && session === token && url !== '/api/login') {
+    token = '';
+    onExpired?.();
   }
-
-  if (!response.ok) {
-    const errorMessage = data?.error || data?.message || data?.details || `API Error: ${response.status} ${response.statusText}`;
-    throw new Error(errorMessage);
+  if (!response.headers.get('content-type')?.includes('application/json')) {
+    throw new Error(
+      'Inventory API unavailable (HTTP ' + response.status + '). Check the deployment and retry.',
+    );
   }
-
+  const data = await response.json();
+  // A rejected notification can still include the current stock snapshot for local export.
+  if (!response.ok && !(url === '/api/send-report' && response.status === 502 && Array.isArray(data.items)))
+    throw new Error(data.error || 'Inventory API request failed.');
   return data;
-};
+}
+
+function post<T>(url: string, data: unknown) {
+  return request<T>(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+}
 
 export const api = {
-  async initDb() {
-    const res = await fetch('/api/init-db', { method: 'POST' });
-    if (!res.ok) {
-      const errorData = await safeJson(res);
-      throw new Error(errorData.error || 'Failed to initialize database');
-    }
-    return res;
+  initDb() {
+    return (ready ??= post<{ realtime: boolean }>('/api/init-db', {}).catch((error) => {
+      ready = undefined;
+      throw error;
+    }));
   },
-
-  async getHealth() {
-    const res = await fetch('/api/health');
-    return safeJson(res);
+  login(pin: string) {
+    return post<{ token: string; adminName: string }>('/api/login', { pin });
   },
-
-  async getInventory() {
-    const res = await fetch('/api/inventory');
-    return safeJson(res);
+  authorize(value: string) {
+    token = value;
   },
-
-  async getSettings() {
-    const res = await fetch('/api/settings');
-    return safeJson(res);
+  onExpired(handler?: () => void) {
+    onExpired = handler;
   },
-
-  async getOrders() {
-    const res = await fetch('/api/orders');
-    return safeJson(res);
+  logout() {
+    if (token) post('/api/logout', {}).catch(() => {});
+    token = '';
   },
-
-  async updateInventoryItem(item: InventoryItem) {
-    const res = await fetch('/api/inventory', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(item),
-    });
-    return safeJson(res);
+  developer(data: unknown) {
+    return post<{ adminName: string; adminEmail: string; configured: boolean }>('/api/developer', data);
   },
-
-  async addOrder(order: Order | Omit<Order, 'id'>) {
-    const res = await fetch('/api/orders', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(order),
-    });
-    return safeJson(res);
+  report(event: 'manual' | 'weekly') {
+    return post<{ sent: boolean; items?: InventoryItem[]; error?: string }>('/api/send-report', { event });
   },
-
-  async updateOrder(order: Order) {
-    const res = await fetch('/api/orders', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(order),
-    });
-    return safeJson(res);
+  getInventory() {
+    return request<InventoryItem[]>('/api/inventory');
   },
-
-  async deleteInventoryItems(ids: string[]) {
-    const res = await fetch('/api/inventory/bulk-delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids }),
-    });
-    return safeJson(res);
+  getOrders() {
+    return request<Order[]>('/api/orders');
   },
-
-  async deleteOrders(ids: string[]) {
-    const res = await fetch('/api/orders/bulk-delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids }),
-    });
-    return safeJson(res);
+  reportLowStock(id: string) {
+    return post<{ notified: boolean }>('/api/inventory', { id, status: 'Low Stock' });
   },
-
-  async bulkAddInventory(items: InventoryItem[]) {
-    const res = await fetch('/api/inventory/bulk', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items }),
-    });
-    return safeJson(res);
+  restock(item: InventoryItem, orderId?: string) {
+    return post('/api/inventory', { id: item.id, status: 'Normal', expectedStatus: item.status, orderId });
   },
-
-  async getPriceReferences(itemId: string): Promise<PriceReference[]> {
-    const res = await fetch(`/api/price-reference/${itemId}`);
-    if (!res.ok) return [];
-    return res.json();
+  addOrder(
+    order: Pick<Order, 'itemId' | 'cost'> & {
+      supplierName: string;
+      expectedStatus?: InventoryItem['status'];
+    },
+  ) {
+    return post<Order>('/api/orders', order);
   },
-
-  async getAllPriceReferences(): Promise<PriceReference[]> {
-    const res = await fetch('/api/price-reference');
-    if (!res.ok) return [];
-    return res.json();
+  deleteInventoryItems(ids: string[]) {
+    return post('/api/inventory/bulk-delete', { ids });
   },
-
-  async savePriceReference(itemId: string, supplierName: string, price: number) {
-    const res = await fetch('/api/price-reference', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ itemId, supplierName, price }),
-    });
-    return safeJson(res);
+  deleteOrders(ids: string[]) {
+    return post('/api/orders/bulk-delete', { ids });
   },
-
-  async getSuppliers() {
-    const res = await fetch('/api/suppliers');
-    return safeJson(res);
+  bulkAddInventory(items: Pick<InventoryItem, 'name' | 'category'>[]) {
+    return post<{ items: InventoryItem[]; skipped: number }>('/api/inventory/bulk-add', { items });
   },
-
-  async saveSupplier(supplier: { id: string; name: string; email: string }) {
-    const res = await fetch('/api/suppliers', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(supplier),
-    });
-    return safeJson(res);
+  getPriceReferences(itemId: string) {
+    return request<PriceReference[]>('/api/price-reference/' + encodeURIComponent(itemId));
   },
-
-  async deleteSupplier(id: string) {
-    const res = await fetch(`/api/suppliers/${id}`, {
-      method: 'DELETE',
-    });
-    return safeJson(res);
-  }
+  getAllPriceReferences() {
+    return request<PriceReference[]>('/api/price-reference');
+  },
+  savePriceReference(itemId: string, supplierName: string, price: number) {
+    return post('/api/price-reference', { itemId, supplierName, price });
+  },
+  getSuppliers() {
+    return request<Supplier[]>('/api/suppliers');
+  },
+  saveSupplier(supplier: Pick<Supplier, 'name' | 'email'>) {
+    return post('/api/suppliers', supplier);
+  },
+  deleteSupplier(id: string) {
+    return request('/api/suppliers/' + encodeURIComponent(id), { method: 'DELETE' });
+  },
 };
